@@ -296,7 +296,13 @@ rebootButton.addEventListener('click', async () => {
   }
 });
 
-pollMaintenanceJob();
+if (jobId === "00000000000000000000000000000000") {
+  statusEl.textContent = 'Chyba';
+  statusEl.className = 'failed';
+  connectionEl.textContent = 'Úlohu se nepodařilo spustit nebo otevřít.';
+} else {
+  pollMaintenanceJob();
+}
 </script>
 </body></html>"""
     return page.replace("__JOB_ID__", json.dumps(job_id)).replace("__ERROR_HTML__", error_html)
@@ -606,6 +612,9 @@ li {{ margin-bottom: 8px; }}
   </form>
 </dialog>
 <script>
+function confirmProxmoxMaintenanceStart() {{
+  return confirm('Spustit přípravu údržby Proxmoxu? Nejdříve proběhne kontrola, poté záloha LXC 103 a VM 104 a následně instalace balíčků. Hostitel se automaticky nerestartuje.');
+}}
 function confirmUpdateSelection() {{
   const selected = Array.from(document.querySelectorAll('#update-dialog input[name="hosts"]:checked'));
   if (!selected.length) {{
@@ -771,61 +780,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": detail}, status=status)
             return
 
-        if request_path == "/proxmox-maintenance/start" or request_path.endswith("/proxmox-maintenance/start"):
-            try:
-                result = api_request(
-                    "/api/proxmox/maintenance/start",
-                    method="POST",
-                    timeout=30,
-                )
-                job_id = result.get("job_id")
-                if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
-                    raise ValueError("API nevrátilo platné ID úlohy Proxmoxu.")
-                self.send_html(render_proxmox_maintenance_page(job_id))
-            except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
-                logger.exception("Could not start Proxmox maintenance")
-                message = "Údržbu Proxmoxu se nepodařilo spustit."
-                if isinstance(exc, HTTPError):
-                    try:
-                        detail = json.loads(exc.read().decode("utf-8")).get("detail")
-                        if detail:
-                            message = str(detail)
-                    except (ValueError, OSError):
-                        pass
-                self.send_html(render_proxmox_maintenance_page("0" * 32, message), status=502)
-            return
-
-        if request_path == "/proxmox-maintenance/reboot" or request_path.endswith("/proxmox-maintenance/reboot"):
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0 or length > 2048:
-                    raise ValueError("Chybí ID úlohy.")
-                form = parse_qs(self.rfile.read(length).decode("utf-8"))
-                job_id = form.get("job_id", [""])[0]
-                if not re.fullmatch(r"[0-9a-f]{32}", job_id):
-                    raise ValueError("Neplatné ID úlohy Proxmoxu.")
-                result = api_request(
-                    f"/api/proxmox/maintenance/jobs/{job_id}/reboot",
-                    method="POST",
-                    timeout=15,
-                    payload={"confirm": True},
-                )
-                self.send_html(render_proxmox_maintenance_page(job_id))
-            except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
-                logger.exception("Could not approve Proxmox reboot")
-                message = "Schválení restartu Proxmoxu se nepodařilo."
-                if isinstance(exc, HTTPError):
-                    try:
-                        detail = json.loads(exc.read().decode("utf-8")).get("detail")
-                        if detail:
-                            message = str(detail)
-                    except (ValueError, OSError):
-                        pass
-                fallback_id = job_id if "job_id" in locals() and re.fullmatch(r"[0-9a-f]{32}", job_id) else "0" * 32
-                self.send_html(render_proxmox_maintenance_page(fallback_id, message), status=502)
-            return
-
-        if request_path == "/terminal-test" or request_path.endswith("/terminal-test"):
         if request_path == "/terminal-test" or request_path.endswith("/terminal-test"):
             self.send_html(render_terminal_test_page())
             return
@@ -899,6 +853,61 @@ class Handler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
         request_path = parsed.path.rstrip("/") or "/"
+        if request_path == "/proxmox-maintenance/start" or request_path.endswith("/proxmox-maintenance/start"):
+            try:
+                result = api_request(
+                    "/api/proxmox/maintenance/start",
+                    method="POST",
+                    timeout=30,
+                )
+                job_id = result.get("job_id")
+                if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                    raise ValueError("API nevrátilo platné ID úlohy Proxmoxu.")
+                self.send_html(render_proxmox_maintenance_page(job_id))
+            except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
+                logger.exception("Could not start Proxmox maintenance")
+                message = "Údržbu Proxmoxu se nepodařilo spustit."
+                if isinstance(exc, HTTPError):
+                    try:
+                        detail = json.loads(exc.read().decode("utf-8")).get("detail")
+                        if detail:
+                            message = str(detail)
+                    except (ValueError, OSError):
+                        pass
+                self.send_html(render_proxmox_maintenance_page("0" * 32, message), status=502)
+            return
+
+        if request_path == "/proxmox-maintenance/reboot" or request_path.endswith("/proxmox-maintenance/reboot"):
+            job_id = ""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 2048:
+                    raise ValueError("Chybí ID úlohy.")
+                form = parse_qs(self.rfile.read(length).decode("utf-8"))
+                job_id = form.get("job_id", [""])[0]
+                if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                    raise ValueError("Neplatné ID úlohy Proxmoxu.")
+                api_request(
+                    f"/api/proxmox/maintenance/jobs/{job_id}/reboot",
+                    method="POST",
+                    timeout=15,
+                    payload={"confirm": True},
+                )
+                self.send_html(render_proxmox_maintenance_page(job_id))
+            except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
+                logger.exception("Could not approve Proxmox reboot")
+                message = "Schválení restartu Proxmoxu se nepodařilo."
+                if isinstance(exc, HTTPError):
+                    try:
+                        detail = json.loads(exc.read().decode("utf-8")).get("detail")
+                        if detail:
+                            message = str(detail)
+                    except (ValueError, OSError):
+                        pass
+                fallback_id = job_id if re.fullmatch(r"[0-9a-f]{32}", job_id) else "0" * 32
+                self.send_html(render_proxmox_maintenance_page(fallback_id, message), status=502)
+            return
+
         if request_path == "/terminal-test" or request_path.endswith("/terminal-test"):
             try:
                 result = api_request(
