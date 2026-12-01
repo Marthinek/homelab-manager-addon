@@ -148,6 +148,7 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
         device_id = html.escape(str(device.get("id", "unknown")))
         os_name = html.escape(str(device.get("os", "Neznámý OS")))
         checked = html.escape(str(device.get("checked", "Neznámý")))
+        management_ip = html.escape(str(device.get("management_ip") or "—"))
         count = int(device.get("update_count", 0))
         packages = device.get("packages", [])
 
@@ -169,6 +170,7 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
         rows.append(
             "<tr>"
             f"<td><strong>{device_id}</strong></td>"
+            f"<td>{management_ip}</td>"
             f"<td>{os_name}</td>"
             f"<td>{status}</td>"
             f"<td>{checked}</td>"
@@ -439,6 +441,7 @@ refreshSelectedSummary();
 <thead>
 <tr>
   <th>Zařízení</th>
+  <th>Management IP</th>
   <th>Operační systém</th>
   <th>Aktualizace</th>
   <th>Poslední kontrola</th>
@@ -446,7 +449,7 @@ refreshSelectedSummary();
 </tr>
 </thead>
 <tbody>
-{''.join(rows) or '<tr><td colspan="5">Zatím nejsou k dispozici žádné výsledky.</td></tr>'}
+{''.join(rows) or '<tr><td colspan="6">Zatím nejsou k dispozici žádné výsledky.</td></tr>'}
 </tbody>
 </table>
 </div>
