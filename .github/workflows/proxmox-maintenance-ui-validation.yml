@@ -1,0 +1,38 @@
+name: Proxmox maintenance UI validation
+
+on:
+  push:
+    branches:
+      - feature/proxmox-maintenance-ui
+    paths:
+      - "homelab_manager/**"
+      - "tests/**"
+      - ".github/workflows/proxmox-maintenance-ui-validation.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "homelab_manager/**"
+      - "tests/**"
+      - ".github/workflows/proxmox-maintenance-ui-validation.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Compile the add-on application
+        run: python -m py_compile homelab_manager/app.py
+
+      - name: Run UI tests
+        run: python -m unittest discover -s tests -v
