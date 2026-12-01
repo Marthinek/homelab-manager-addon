@@ -111,7 +111,203 @@ def supervisor_devices():
     return devices
 
 
-def render_page(devices, error=None, notice=None, system_filter="all"):
+
+def render_proxmox_maintenance_card(data):
+    if not isinstance(data, dict):
+        return ""
+
+    if not data.get("enabled"):
+        return ""
+
+    active = data.get("active_job") or {}
+    last = data.get("last_job") or {}
+    job = active or last
+    job_id = str(job.get("job_id") or "")
+    status = str(job.get("status") or "")
+    message = html.escape(str(job.get("message") or ""))
+    status_labels = {
+        "queued": "Ve frontě",
+        "preflight": "Kontrola",
+        "backup": "Zálohování",
+        "updating": "Instalace aktualizací",
+        "awaiting_reboot": "Čeká na restart",
+        "scheduling_reboot": "Plánování restartu",
+        "reboot_scheduled": "Restart naplánován",
+        "verifying": "Ověřování po restartu",
+        "completed": "Dokončeno",
+        "failed": "Selhalo",
+        "verification_failed": "Ověření selhalo",
+        "reboot_schedule_failed": "Restart se nepodařilo naplánovat",
+    }
+    label = html.escape(status_labels.get(status, status or "Zatím nespouštěno"))
+
+    if active and re.fullmatch(r"[0-9a-f]{32}", job_id):
+        action_html = (
+            f"<a class='button' href='proxmox-maintenance-status?job_id={job_id}'>"
+            "Zobrazit průběh údržby</a>"
+        )
+    else:
+        action_html = (
+            "<form method='post' action='proxmox-maintenance/start' "
+            "onsubmit='return confirmProxmoxMaintenanceStart()'>"
+            "<button type='submit'>Zálohovat a aktualizovat Proxmox</button>"
+            "</form>"
+        )
+
+    detail_html = (
+        f"<p class='muted'>{label}</p><p>{message}</p>"
+        if job else
+        "<p class='muted'>Zatím nebyla spuštěna žádná údržba.</p>"
+    )
+    if status == "awaiting_reboot" and re.fullmatch(r"[0-9a-f]{32}", job_id):
+        detail_html += "<p><strong>Aktualizace hotová. Restart vyžaduje samostatné schválení.</strong></p>"
+
+    return f"""
+<section class="card">
+  <h2>Proxmox VE · bezpečná údržba</h2>
+  <p>Nejprve se zálohují LXC 103 a Home Assistant VM 104. Poté se nainstalují aktualizace bez automatického restartu.</p>
+  {detail_html}
+  {action_html}
+</section>
+"""
+
+
+def render_proxmox_maintenance_page(job_id, error=None):
+    if not re.fullmatch(r"[0-9a-f]{32}", str(job_id)):
+        raise ValueError("Neplatné ID úlohy Proxmoxu.")
+    error_html = f"<p class='error'>{html.escape(error)}</p>" if error else ""
+    page = """<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Údržba Proxmoxu · Homelab Manager</title>
+<style>
+:root { color-scheme:light dark; --border:#8885; --panel:#8881; --blue:#287ac2; --green:#2e9d58; --red:#d64545; --orange:#b7791f; }
+body { font-family:Arial,sans-serif; margin:20px; color:var(--primary-text-color,inherit); background:var(--primary-background-color,transparent); }
+main { max-width:1100px; margin:0 auto; }
+.card { border:1px solid var(--border); border-radius:12px; padding:18px; background:var(--card-background-color,var(--panel)); margin:16px 0; }
+header,.toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+#job-status { font-weight:700; padding:6px 10px; border-radius:20px; background:var(--panel); }
+#job-status.running,#job-status.preflight,#job-status.backup,#job-status.updating,#job-status.verifying,#job-status.queued { color:var(--blue); }
+#job-status.awaiting_reboot { color:var(--orange); }
+#job-status.completed { color:var(--green); }
+#job-status.failed,#job-status.verification_failed,#job-status.reboot_schedule_failed { color:var(--red); }
+button,.button { display:inline-block; background:var(--blue); color:white; border:0; border-radius:8px; padding:11px 16px; font-size:1em; text-decoration:none; cursor:pointer; }
+button:disabled { opacity:.5; cursor:wait; }
+.secondary { color:var(--primary-text-color,inherit); }
+.muted,small { opacity:.7; }
+.error { color:var(--red); }
+#terminal { background:#101820; color:#d1d5db; border-radius:10px; padding:16px; min-height:260px; max-height:60vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; }
+#reboot-panel { border:1px solid var(--orange); border-radius:10px; padding:16px; margin:16px 0; }
+</style>
+</head>
+<body><main>
+<header>
+  <div><h1>Údržba Proxmoxu</h1><p class="muted">pve-main · záloha → aktualizace → samostatné schválení restartu</p></div>
+  <span id="job-status" class="queued">Načítám stav…</span>
+</header>
+<section class="card">
+  <p id="job-message">Načítám stav úlohy…</p>
+  <p class="muted" id="connection-message">Stav se obnovuje automaticky.</p>
+  <div id="reboot-panel" hidden>
+    <h2>Aktualizace dokončena – restart je nutný</h2>
+    <p>Restart zatím neproběhl. Po potvrzení se Proxmox nejprve pokusí korektně vypnout LXC 103 a VM 104. Pokud se některý host nevypne, Proxmox se nerestartuje.</p>
+    <button id="approve-reboot" type="button">Schválit restart Proxmoxu</button>
+  </div>
+</section>
+<pre id="terminal" aria-live="polite">Čekám na výstup Ansible…</pre>
+<div class="toolbar">
+  <p class="muted">Při restartu může být Home Assistant i řídicí API dočasně nedostupné. Stránka se bude automaticky znovu připojovat.</p>
+  <a class="button secondary" href="./">Zpět na přehled</a>
+</div>
+__ERROR_HTML__
+</main>
+<script>
+const jobId = __JOB_ID__;
+const appBase = new URL('.', window.location.href);
+const statusEl = document.getElementById('job-status');
+const messageEl = document.getElementById('job-message');
+const connectionEl = document.getElementById('connection-message');
+const terminalEl = document.getElementById('terminal');
+const rebootPanel = document.getElementById('reboot-panel');
+const rebootButton = document.getElementById('approve-reboot');
+const labels = {
+  queued:'Ve frontě', preflight:'Kontrola', backup:'Zálohování', updating:'Aktualizace',
+  awaiting_reboot:'Čeká na restart', scheduling_reboot:'Plánování restartu',
+  reboot_scheduled:'Restart naplánován', verifying:'Ověřování po restartu',
+  completed:'Dokončeno', failed:'Selhalo',
+  verification_failed:'Ověření selhalo', reboot_schedule_failed:'Restart se nepodařilo naplánovat'
+};
+const terminalStates = ['completed','failed','verification_failed','reboot_schedule_failed'];
+let pollTimer = null;
+
+async function pollMaintenanceJob() {
+  try {
+    const url = new URL('proxmox-maintenance-job?job_id=' + encodeURIComponent(jobId), appBase);
+    const response = await fetch(url, {cache:'no-store'});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Stav úlohy není dostupný.');
+    statusEl.textContent = labels[data.status] || data.status || 'Neznámý stav';
+    statusEl.className = data.status || '';
+    messageEl.textContent = data.message || '';
+    connectionEl.textContent = data.zerotier_status
+      ? 'ZeroTier v management LXC: ' + data.zerotier_status + ' (informativní kontrola)'
+      : 'Poslední aktualizace stavu: ' + new Date().toLocaleTimeString();
+    terminalEl.textContent = data.output || 'Zatím není k dispozici výstup Ansible.';
+    rebootPanel.hidden = !(data.status === 'awaiting_reboot' && data.requires_reboot === true);
+    rebootButton.disabled = false;
+
+    if (terminalStates.includes(data.status)) {
+      connectionEl.textContent += ' · Úloha je dokončena.';
+      return;
+    }
+    const delay = data.status === 'awaiting_reboot' ? 10000 : 5000;
+    pollTimer = window.setTimeout(pollMaintenanceJob, delay);
+  } catch (error) {
+    statusEl.textContent = 'Čekám na dostupnost řadiče';
+    statusEl.className = 'verifying';
+    messageEl.textContent = 'Proxmox, Home Assistant nebo řídicí LXC se mohou právě restartovat. Automaticky zkouším spojení obnovit.';
+    connectionEl.textContent = 'Poslední chyba: ' + error.message;
+    pollTimer = window.setTimeout(pollMaintenanceJob, 5000);
+  }
+}
+
+rebootButton.addEventListener('click', async () => {
+  if (!window.confirm('Opravdu schválit restart Proxmoxu? LXC 103 a VM 104 budou nejprve korektně vypnuty. Pokud se některý z nich nevypne, restart hostitele se neprovede.')) return;
+  rebootButton.disabled = true;
+  try {
+    const response = await fetch(new URL('proxmox-maintenance/reboot', appBase), {
+      method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams({job_id:jobId})
+    });
+    if (!response.ok) {
+      let detail = 'Schválení restartu se nepodařilo.';
+      try { const payload = await response.json(); detail = payload.error || payload.detail || detail; } catch (_) {}
+      throw new Error(detail);
+    }
+    const html = await response.text();
+    document.open(); document.write(html); document.close();
+  } catch (error) {
+    messageEl.textContent = error.message;
+    rebootButton.disabled = false;
+    pollMaintenanceJob();
+  }
+});
+
+if (jobId === "00000000000000000000000000000000") {
+  statusEl.textContent = 'Chyba';
+  statusEl.className = 'failed';
+  connectionEl.textContent = 'Úlohu se nepodařilo spustit nebo otevřít.';
+} else {
+  pollMaintenanceJob();
+}
+</script>
+</body></html>"""
+    return page.replace("__JOB_ID__", json.dumps(job_id)).replace("__ERROR_HTML__", error_html)
+
+def render_page(devices, error=None, notice=None, system_filter="all", proxmox_maintenance=None):
     total_updates = sum(
         int(device.get("update_count", 0)) for device in devices
     )
@@ -211,6 +407,7 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
     notice_html = (
         f"<div class='notice'>{html.escape(notice)}</div>" if notice else ""
     )
+    proxmox_maintenance_html = render_proxmox_maintenance_card(proxmox_maintenance)
 
     page = f"""<!doctype html>
 <html lang="cs">
@@ -358,6 +555,7 @@ li {{ margin-bottom: 8px; }}
 </header>
 {error_html}
 {notice_html}
+{proxmox_maintenance_html}
 <div class="summary">
   <div class="card">
     <span class="card-label">Spravovaná zařízení</span>
@@ -414,6 +612,9 @@ li {{ margin-bottom: 8px; }}
   </form>
 </dialog>
 <script>
+function confirmProxmoxMaintenanceStart() {{
+  return confirm('Spustit přípravu údržby Proxmoxu? Nejdříve proběhne kontrola, poté záloha LXC 103 a VM 104 a následně instalace balíčků. Hostitel se automaticky nerestartuje.');
+}}
 function confirmUpdateSelection() {{
   const selected = Array.from(document.querySelectorAll('#update-dialog input[name="hosts"]:checked'));
   if (!selected.length) {{
@@ -550,6 +751,35 @@ class Handler(BaseHTTPRequestHandler):
         request_path = parsed.path.rstrip("/") or "/"
         # Home Assistant may keep its app/Ingress prefix in the forwarded URL.
         # Match application routes by their final path component.
+        if request_path == "/proxmox-maintenance-status" or request_path.endswith("/proxmox-maintenance-status"):
+            job_id = parse_qs(parsed.query).get("job_id", [""])[0]
+            try:
+                self.send_html(render_proxmox_maintenance_page(job_id))
+            except ValueError as exc:
+                self.send_html(render_proxmox_maintenance_page("0" * 32, str(exc)), status=400)
+            return
+
+        if request_path == "/proxmox-maintenance-job" or request_path.endswith("/proxmox-maintenance-job"):
+            job_id = parse_qs(parsed.query).get("job_id", [""])[0]
+            if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                self.send_json({"error": "Neplatné ID úlohy Proxmoxu."}, status=400)
+                return
+            try:
+                data = api_request(f"/api/proxmox/maintenance/jobs/{job_id}", timeout=15)
+                self.send_json(data)
+            except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
+                logger.warning("Could not load Proxmox maintenance job %s: %s", job_id, type(exc).__name__)
+                status = exc.code if isinstance(exc, HTTPError) else 502
+                detail = "Stav údržby Proxmoxu není právě dostupný."
+                if isinstance(exc, HTTPError):
+                    try:
+                        payload = json.loads(exc.read().decode("utf-8"))
+                        detail = str(payload.get("detail") or detail)
+                    except (ValueError, OSError):
+                        pass
+                self.send_json({"error": detail}, status=status)
+            return
+
         if request_path == "/terminal-test" or request_path.endswith("/terminal-test"):
             self.send_html(render_terminal_test_page())
             return
@@ -595,10 +825,19 @@ class Handler(BaseHTTPRequestHandler):
                 )
             devices = data.get("devices", [])
             devices.extend(supervisor_devices())
+            proxmox_maintenance = None
+            try:
+                proxmox_maintenance = api_request("/api/proxmox/maintenance", timeout=15)
+            except HTTPError as maintenance_exc:
+                if maintenance_exc.code != 404:
+                    logger.warning("Could not load Proxmox maintenance status: HTTP %s", maintenance_exc.code)
+            except (URLError, TimeoutError, ValueError, OSError) as maintenance_exc:
+                logger.warning("Could not load Proxmox maintenance status: %s", type(maintenance_exc).__name__)
             page = render_page(
                 devices,
                 error=compatibility_notice,
                 system_filter=system_filter,
+                proxmox_maintenance=proxmox_maintenance,
             )
         except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
             logger.warning("Could not load updates: %s", type(exc).__name__)
@@ -614,6 +853,61 @@ class Handler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
         request_path = parsed.path.rstrip("/") or "/"
+        if request_path == "/proxmox-maintenance/start" or request_path.endswith("/proxmox-maintenance/start"):
+            try:
+                result = api_request(
+                    "/api/proxmox/maintenance/start",
+                    method="POST",
+                    timeout=30,
+                )
+                job_id = result.get("job_id")
+                if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                    raise ValueError("API nevrátilo platné ID úlohy Proxmoxu.")
+                self.send_html(render_proxmox_maintenance_page(job_id))
+            except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
+                logger.exception("Could not start Proxmox maintenance")
+                message = "Údržbu Proxmoxu se nepodařilo spustit."
+                if isinstance(exc, HTTPError):
+                    try:
+                        detail = json.loads(exc.read().decode("utf-8")).get("detail")
+                        if detail:
+                            message = str(detail)
+                    except (ValueError, OSError):
+                        pass
+                self.send_html(render_proxmox_maintenance_page("0" * 32, message), status=502)
+            return
+
+        if request_path == "/proxmox-maintenance/reboot" or request_path.endswith("/proxmox-maintenance/reboot"):
+            job_id = ""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 2048:
+                    raise ValueError("Chybí ID úlohy.")
+                form = parse_qs(self.rfile.read(length).decode("utf-8"))
+                job_id = form.get("job_id", [""])[0]
+                if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                    raise ValueError("Neplatné ID úlohy Proxmoxu.")
+                api_request(
+                    f"/api/proxmox/maintenance/jobs/{job_id}/reboot",
+                    method="POST",
+                    timeout=15,
+                    payload={"confirm": True},
+                )
+                self.send_html(render_proxmox_maintenance_page(job_id))
+            except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
+                logger.exception("Could not approve Proxmox reboot")
+                message = "Schválení restartu Proxmoxu se nepodařilo."
+                if isinstance(exc, HTTPError):
+                    try:
+                        detail = json.loads(exc.read().decode("utf-8")).get("detail")
+                        if detail:
+                            message = str(detail)
+                    except (ValueError, OSError):
+                        pass
+                fallback_id = job_id if re.fullmatch(r"[0-9a-f]{32}", job_id) else "0" * 32
+                self.send_html(render_proxmox_maintenance_page(fallback_id, message), status=502)
+            return
+
         if request_path == "/terminal-test" or request_path.endswith("/terminal-test"):
             try:
                 result = api_request(
