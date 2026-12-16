@@ -119,7 +119,11 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
         1 for device in devices
         if int(device.get("update_count", 0)) > 0 and not device.get("error")
     )
-    device_errors = sum(1 for device in devices if device.get("error"))
+    device_unavailable = sum(1 for device in devices if device.get("status") == "unreachable")
+    device_errors = sum(
+        1 for device in devices
+        if device.get("error") and device.get("status") != "unreachable"
+    )
 
     def device_system(device):
         os_name = str(device.get("os", "")).lower()
@@ -152,18 +156,27 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
         count = int(device.get("update_count", 0))
         packages = device.get("packages", [])
 
-        if device.get("error"):
+        if device.get("status") == "unreachable":
+            status = "<span class='status-pill status-unreachable'>Nedostupné</span>"
+        elif device.get("error"):
             status = "<span class='status-pill status-error'>Chyba</span>"
         elif count:
             status = f"<span class='status-pill status-updates'>{count} aktualizací</span>"
         else:
             status = "<span class='status-pill status-ok'>Aktuální</span>"
 
+        message = device.get("message")
+        message_html = (
+            f"<p class='muted'> {html.escape(str(message))}</p>"
+            if message else ""
+        )
         if packages:
-            package_html = "<ul>" + "".join(
+            package_html = message_html + "<ul>" + "".join(
                 f"<li><code>{html.escape(str(package))}</code></li>"
                 for package in packages
             ) + "</ul>"
+        elif message:
+            package_html = message_html
         else:
             package_html = "<span class='muted'>Žádné dostupné aktualizace</span>"
 
@@ -183,7 +196,7 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
         device_id_raw = str(device.get("id", ""))
         count = int(device.get("update_count", 0))
         is_openwrt = "openwrt" in device.get("groups", [])
-        if device.get("can_update"):
+        if device.get("can_update") and device.get("status") != "unreachable":
             update_choices.append(
                 "<label class='update-choice'>"
                 f"<input type='checkbox' name='hosts' value='{html.escape(device_id_raw, quote=True)}' "
@@ -194,7 +207,12 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
                 "</label>"
             )
         else:
-            reason = html.escape(str(device.get("update_reason", "Tento typ není podporován.")))
+            default_reason = (
+                "Zařízení není dostupné."
+                if device.get("status") == "unreachable"
+                else "Tento typ není podporován."
+            )
+            reason = html.escape(str(device.get("update_reason", default_reason)))
             update_choices.append(
                 "<label class='update-choice disabled'>"
                 f"<input type='checkbox' disabled> "
@@ -250,7 +268,7 @@ h1 {{ margin-bottom: 8px; }}
 .back-link:hover {{ background: var(--panel); }}
  .summary {{
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
   margin: 20px 0;
 }}
@@ -276,6 +294,7 @@ h1 {{ margin-bottom: 8px; }}
 .status-updates {{ color: var(--error-color, #d64545); background: #d6454518; }}
 .status-ok {{ color: var(--success-color, #2e9d58); background: #2e9d5818; }}
 .status-error {{ color: var(--error-color, #d64545); background: #d6454520; }}
+.status-unreachable {{ color: #b7791f; background: #d69e241f; }}
 .toolbar {{
   display: flex;
   align-items: center;
@@ -378,6 +397,11 @@ li {{ margin-bottom: 8px; }}
     <span class="card-label">Chyby kontroly</span>
     <span class="number">{device_errors}</span>
     <span class="card-detail">Zařízení s chybou načtení</span>
+  </div>
+  <div class="card">
+    <span class="card-label">Nedostupná zařízení</span>
+    <span class="number">{device_unavailable}</span>
+    <span class="card-detail">Nelze se k nim připojit</span>
   </div>
 </div>
 <div class="toolbar">
