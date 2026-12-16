@@ -212,7 +212,7 @@ def render_page(devices, error=None, notice=None, system_filter="all"):
                 if device.get("status") == "unreachable"
                 else "Tento typ není podporován."
             )
-            reason = html.escape(str(device.get("update_reason", default_reason)))
+            reason = html.escape(str(device.get("update_reason") or default_reason))
             update_choices.append(
                 "<label class='update-choice disabled'>"
                 f"<input type='checkbox' disabled> "
